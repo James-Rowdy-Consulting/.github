@@ -1,0 +1,186 @@
+# Reusable analysis, advisory by default. Each failing step retains its failure
+# outcome; blocking=true makes it fail the job. Explicit bash preserves pipeline
+# exit status. Downstream Node checks require a successful lockfile install.
+# Callers must pin this workflow to a reviewed full commit SHA and pass no secrets.
+name: Static Analysis (reusable)
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  node-quality:
+    if: ${{ inputs.node_enabled }}
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+    - id: detect
+      name: Detect Node project
+      run: |
+        if [ -f package.json ]; then echo "has=true" >> "$GITHUB_OUTPUT"; else echo "has=false" >> "$GITHUB_OUTPUT"; fi
+        if [ -f tsconfig.json ]; then echo "ts=true" >> "$GITHUB_OUTPUT"; else echo "ts=false" >> "$GITHUB_OUTPUT"; fi
+        if compgen -G 'eslint.config.*' >/dev/null || compgen -G '.eslintrc*' >/dev/null; then
+          echo "eslint=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "eslint=false" >> "$GITHUB_OUTPUT"
+        fi
+    - if: steps.detect.outputs.has == 'true'
+      uses: actions/setup-node@v7
+      with:
+        node-version: '22'
+    - uses: oven-sh/setup-bun@v2
+      if: steps.detect.outputs.has == 'true' && (hashFiles('bun.lock') != '' || hashFiles('bun.lockb') != '')
+    - name: Install dependencies
+      if: steps.detect.outputs.has == 'true'
+      continue-on-error: ${{ !inputs.blocking }}
+      run: |
+        if [ -f pnpm-lock.yaml ]; then
+          corepack enable
+          pnpm install --frozen-lockfile
+        elif [ -f yarn.lock ]; then
+          corepack enable
+          yarn install --frozen-lockfile
+        elif [ -f package-lock.json ]; then
+          npm ci
+        elif [ -f bun.lock ] || [ -f bun.lockb ]; then
+          echo "::error::Bun project: supply a repo-specific Bun install before using Node analysis."
+          exit 1
+        else
+          npm install
+        fi
+        test -d node_modules
+      id: install
+    - name: TypeScript typecheck (tsc --noEmit)
+      if: steps.install.outcome == 'success' && steps.detect.outputs.ts == 'true'
+      run: |
+        echo "### TypeScript typecheck (tsc --noEmit)" >> "$GITHUB_STEP_SUMMARY"
+        npx --no-install tsc --noEmit 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+      continue-on-error: ${{ !inputs.blocking }}
+    - name: ESLint
+      if: steps.install.outcome == 'success' && steps.detect.outputs.eslint == 'true'
+      run: |
+        echo "### ESLint" >> "$GITHUB_STEP_SUMMARY"
+        npx --no-install eslint . --max-warnings=0 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+      continue-on-error: ${{ !inputs.blocking }}
+    - name: Dead code / unused exports (knip)
+      if: steps.install.outcome == 'success' && steps.detect.outputs.has == 'true'
+      run: |
+        echo "### Dead code / unused exports (knip)" >> "$GITHUB_STEP_SUMMARY"
+        npx --yes knip --no-progress 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+      continue-on-error: ${{ !inputs.blocking }}
+    - name: Copy-paste duplication (jscpd)
+      if: steps.install.outcome == 'success' && steps.detect.outputs.has == 'true'
+      run: |
+        echo "### Copy-paste duplication (jscpd)" >> "$GITHUB_STEP_SUMMARY"
+        npx --yes jscpd --min-lines 20 --min-tokens 120 --threshold "$JSCPD_THRESHOLD" --reporters console --ignore "**/node_modules/**,**/dist/**,**/.next/**,**/*.min.*" . 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+      continue-on-error: ${{ !inputs.blocking }}
+      env:
+        JSCPD_THRESHOLD: ${{ inputs.jscpd_threshold }}
+  python-quality:
+    if: ${{ inputs.python_enabled }}
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+    - id: detect
+      name: Detect Python project
+      run: |
+        if compgen -G 'requirements*.txt' >/dev/null || [ -f pyproject.toml ] || [ -f setup.py ] || [ -f Pipfile ]; then
+          echo "has=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "has=false" >> "$GITHUB_OUTPUT"
+        fi
+    - if: steps.detect.outputs.has == 'true'
+      uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - name: Ruff lint
+      if: steps.detect.outputs.has == 'true'
+      run: |
+        pip install --quiet ruff
+        ruff check . 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+      continue-on-error: ${{ !inputs.blocking }}
+    - name: Ruff format check
+      if: steps.detect.outputs.has == 'true'
+      run: |
+        pip install --quiet ruff
+        ruff format --check . 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+      continue-on-error: ${{ !inputs.blocking }}
+    - name: Dead code (vulture)
+      if: steps.detect.outputs.has == 'true'
+      run: |
+        pip install --quiet vulture
+        vulture . --min-confidence 80 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+      continue-on-error: ${{ !inputs.blocking }}
+    - name: Dependency audit (pip-audit)
+      if: steps.detect.outputs.has == 'true'
+      run: |
+        pip install --quiet pip-audit
+        shopt -s nullglob
+        requirements=(requirements*.txt)
+        if (( ${#requirements[@]} )); then
+          args=()
+          for file in "${requirements[@]}"; do args+=(-r "$file"); done
+          pip-audit "${args[@]}" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+        elif [ -f pyproject.toml ]; then
+          pip-audit . 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+        elif [ -f Pipfile ]; then
+          pip install --quiet pipenv
+          pipenv requirements > "$RUNNER_TEMP/audit-requirements.txt"
+          pip-audit -r "$RUNNER_TEMP/audit-requirements.txt" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+        elif [ -f setup.py ]; then
+          python -m venv "$RUNNER_TEMP/audit-env"
+          "$RUNNER_TEMP/audit-env/bin/python" -m pip install .
+          "$RUNNER_TEMP/audit-env/bin/python" -m pip freeze > "$RUNNER_TEMP/audit-requirements.txt"
+          pip-audit -r "$RUNNER_TEMP/audit-requirements.txt" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+        else
+          echo "::error::Detected Python project has no supported dependency source."
+          exit 1
+        fi
+      continue-on-error: ${{ !inputs.blocking }}
+  secret-scan:
+    if: ${{ inputs.secrets_enabled }}
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+    - name: gitleaks
+      run: |
+        VER=8.21.2
+        curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${VER}/gitleaks_${VER}_linux_x64.tar.gz" | tar -xz gitleaks
+        ./gitleaks detect --no-banner --redact -v 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+      continue-on-error: ${{ !inputs.blocking }}
+'on':
+  workflow_call:
+    inputs:
+      blocking:
+        description: If true, fail the job on findings. Default false (advisory).
+        type: boolean
+        required: false
+        default: false
+      node_enabled:
+        description: Run the Node/TypeScript job.
+        type: boolean
+        required: false
+        default: true
+      python_enabled:
+        description: Run the Python job.
+        type: boolean
+        required: false
+        default: true
+      secrets_enabled:
+        description: Run the gitleaks secret scan (only scans the working tree/history of the checked-out
+          ref).
+        type: boolean
+        required: false
+        default: true
+      jscpd_threshold:
+        description: Max % duplicated lines before jscpd reports (advisory note only).
+        type: string
+        required: false
+        default: '5'
+defaults:
+  run:
+    shell: bash
